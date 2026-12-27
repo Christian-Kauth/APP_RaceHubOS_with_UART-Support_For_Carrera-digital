@@ -1,0 +1,732 @@
+--- /dev/null
++++ b/packages/backend/src/services/serial.js
+@@ -0,0 +1,262 @@
++import { EventEmitter } from 'node:events';
++import { stat } from 'node:fs/promises';
++import { checksum } from './protocol.js';
++
++const USB_PREFIX = 'USB:';
++const USB_PATH = /^\/dev\/tty(?:USB|ACM)\d+$/;
++const MAX_FRAME = 128;
++const DEFAULT_TIMEOUT = 3000;
++
++export const isSerialAddress = (address) => typeof address === 'string' && address.startsWith(USB_PREFIX);
++
++export function serialPath(address) {
++  const path = isSerialAddress(address) ? address.slice(USB_PREFIX.length) : '';
++  if (!USB_PATH.test(path))
++    throw new Error('Invalid USB serial address (expected USB:/dev/ttyUSB0 or USB:/dev/ttyACM0)');
++  return path;
++}
++
++const loadSerialPort = async () => (await import('serialport')).SerialPort;
++const callback = (fn) => new Promise((resolve, reject) => fn((error) => (error ? reject(error) : resolve())));
++
++/** Only enumerate USB serial devices on Linux. No commands are sent during discovery. */
++export async function listSerialDevices(load = loadSerialPort) {
++  if (process.platform !== 'linux') return [];
++  const Port = await load();
++  const ports = await Port.list();
++  return ports
++    .filter((port) => USB_PATH.test(port.path))
++    .sort((a, b) => a.path.localeCompare(b.path))
++    .map(({ path }) => ({
++      address: USB_PREFIX + path,
++      name: `Control Unit (USB – ${path})`,
++      type: 'controlUnit',
++    }));
++}
++
++/** Carrera PC-UNIT requests use a leading quote and a trailing dollar, in both
++ * read and write commands. Replies contain the command byte and end in $ or #. */
++export function encodeSerialRequest(body) {
++  return Buffer.concat([Buffer.from('"'), body, Buffer.from('$')]);
++}
++
++/** A stream parser: a USB read is not necessarily a complete CU reply. Oversized
++ * or non-printable frames are discarded up to the next terminator. */
++export class SerialFrameDecoder {
++  bytes = [];
++  discard = false;
++
++  reset() {
++    this.bytes = [];
++    this.discard = false;
++  }
++
++  push(chunk) {
++    const frames = [];
++    for (const byte of chunk) {
++      if (byte === 0x24 || byte === 0x23) {
++        if (!this.discard && this.bytes.length) frames.push(Buffer.from(this.bytes));
++        this.reset();
++      } else if (byte === 0x22) {
++        // A leading quote is not part of a reply (e.g. stale request echo).
++        this.bytes = [];
++        this.discard = true;
++      } else if (!this.discard) {
++        if (byte < 0x20 || byte > 0x7e || this.bytes.length >= MAX_FRAME) {
++          this.bytes = [];
++          this.discard = true;
++        } else {
++          this.bytes.push(byte);
++        }
++      }
++    }
++    return frames;
++  }
++}
++
++/** Strictly validate the two read replies before passing them to RaceHubOS. */
++export function validReadReply(frame) {
++  const text = frame.toString('ascii');
++  if (frame[0] === 0x30) {
++    if (!/^0[0-9]{4}[0-?]$/.test(text)) return false;
++  } else if (frame[0] === 0x3f) {
++    const expected = frame[1] === 0x3a ? [16, 18] : [12];
++    if (!expected.includes(frame.length) || !/^\?[0-?]+$/.test(text)) return false;
++  } else {
++    return false;
++  }
++  return frame.at(-1) === 0x30 + checksum(frame, 1, frame.length - 2);
++}
++
++/** SerialPort transport with the same ready/data/disconnect interface as BLEService.
++ * The port is not considered ready before a valid firmware reply. */
++export class SerialService extends EventEmitter {
++  constructor({ load = loadSerialPort, timeout = DEFAULT_TIMEOUT, verifyPath = stat } = {}) {
++    super();
++    this.load = load;
++    this.timeout = timeout;
++    this.verifyPath = verifyPath;
++    this.decoder = new SerialFrameDecoder();
++    this.port = null;
++    this.address = null;
++    this.connected = false;
++    this.connecting = false;
++    this.probe = null;
++  }
++
++  async connect(address) {
++    if (this.connected) throw new Error('Already connected');
++    if (this.connecting) throw new Error('Connection already in progress');
++    const path = serialPath(address);
++    this.connecting = true;
++    let openedPort;
++    try {
++      if (!(await this.verifyPath(path)).isCharacterDevice())
++        throw new Error(`${path} is not a serial character device`);
++      const Port = await this.load();
++      const port = new Port({
++        path,
++        baudRate: 19200,
++        dataBits: 8,
++        stopBits: 1,
++        parity: 'none',
++        rtscts: false,
++        xon: false,
++        xoff: false,
++        xany: false,
++        lock: true,
++        autoOpen: false,
++      });
++      openedPort = port;
++      this.port = port;
++      this.address = address;
++      this.decoder.reset();
++      port.on('data', (data) => {
++        if (this.port === port) this.handleData(data);
++      });
++      port.on('error', (error) => {
++        if (this.port !== port) return;
++        this.probe?.reject(error);
++        console.warn('[USB Carrera]', error.message);
++        // A hardware error must not leave the UI showing a working connection.
++        if (this.connected) this.disconnect().catch((err) => console.warn('[USB Carrera]', err.message));
++      });
++      port.on('close', () => {
++        if (this.port !== port) return;
++        this.probe?.reject(new Error('USB serial port closed'));
++        this.clearPort(port);
++      });
++
++      await callback((done) => port.open(done));
++      if (this.port !== port) throw new Error('USB serial connection cancelled');
++      await callback((done) => port.flush(done));
++      if (this.port !== port) throw new Error('USB serial connection cancelled');
++      await this.probeVersion(port);
++      if (this.port !== port || !port.isOpen) throw new Error('USB serial port closed');
++      this.connected = true;
++      this.emit('ready');
++      console.log('[USB Carrera] Connected:', path);
++    } catch (error) {
++      await this.disconnect().catch(() => {});
++      if (openedPort?.isOpen) await callback((done) => openedPort.close(done)).catch(() => {});
++      throw new Error(`USB Carrera ${path}: ${error.message}`, { cause: error });
++    } finally {
++      this.connecting = false;
++    }
++  }
++
++  async probeVersion(port) {
++    return new Promise((resolve, reject) => {
++      const finish = (error) => {
++        clearTimeout(timer);
++        this.probe = null;
++        if (error) reject(error);
++        else resolve();
++      };
++      const probe = {
++        resolve: () => finish(),
++        reject: finish,
++        rxBytes: 0,
++        sample: Buffer.alloc(0),
++      };
++      const timer = setTimeout(
++        () =>
++          finish(
++            new Error(
++              `No valid CU firmware reply (19200 8N1; RX: ${probe.rxBytes} bytes` +
++                (probe.sample.length ? `, first bytes: ${probe.sample.toString('hex')}` : '') +
++                '). Check wiring, TTL levels, power and other serial programs.'
++            )
++          ),
++        this.timeout
++      );
++      this.probe = probe;
++      this.write(port, Buffer.from('0')).catch((error) => {
++        if (this.probe === probe) probe.reject(error);
++      });
++    });
++  }
++
++  handleData(chunk) {
++    if (this.probe) {
++      this.probe.rxBytes += chunk.length;
++      const remaining = 24 - this.probe.sample.length;
++      if (remaining > 0) this.probe.sample = Buffer.concat([this.probe.sample, chunk.subarray(0, remaining)]);
++    }
++    for (const frame of this.decoder.push(chunk)) {
++      if (frame[0] === 0x30 || frame[0] === 0x3f) {
++        if (!validReadReply(frame)) {
++          console.warn('[USB Carrera] Invalid read reply:', frame.toString('hex'));
++          continue;
++        }
++      } else if (!'TJ=:'.includes(String.fromCharCode(frame[0])) || frame.length > 2) {
++        continue;
++      }
++      if (this.probe) {
++        if (frame[0] === 0x30) {
++          console.log('[USB Carrera] Firmware:', frame.subarray(1, 5).toString('ascii'));
++          this.probe.resolve();
++        }
++      } else if (this.connected) {
++        this.emit('data', frame);
++      }
++    }
++  }
++
++  async write(port, body) {
++    if (!port?.isOpen) throw new Error('USB serial port is not open');
++    await callback((done) => port.write(encodeSerialRequest(body), done));
++    await callback((done) => port.drain(done));
++  }
++
++  async send(body) {
++    if (!this.connected) throw new Error('USB serial port is not connected');
++    return this.write(this.port, body);
++  }
++
++  clearPort(port) {
++    if (this.port !== port) return;
++    this.port = null;
++    this.decoder.reset();
++    const wasConnected = this.connected;
++    this.connected = false;
++    if (wasConnected) this.emit('disconnect');
++  }
++
++  async disconnect() {
++    const port = this.port;
++    this.probe?.reject(new Error('USB serial connection cancelled'));
++    if (!port) return;
++    try {
++      if (port.isOpen) await callback((done) => port.close(done));
++    } finally {
++      this.clearPort(port);
++    }
++  }
++
++  getPeripheralInfo() {
++    return this.connected
++      ? { name: 'Control Unit (USB)', address: this.address, transport: 'serial', baudRate: 19200 }
++      : null;
++  }
++}
+--- a/packages/backend/src/services/controlUnit.js
++++ b/packages/backend/src/services/controlUnit.js
+@@ -1,6 +1,7 @@
+ import EventEmitter from 'events';
+ import { BLEService, addressOf } from './ble.js';
+ import * as protocol from './protocol.js';
++import { SerialService, isSerialAddress } from './serial.js';
+ 
+ /** A status message, then the variant with two more bytes before the checksum. */
+ const STATUS_FORMATS = ['2x8YYYBYC', '2x8YYYBYxxC'];
+@@ -35,21 +36,37 @@
+   constructor() {
+     super();
+     this.ble = new BLEService();
++    this.serial = new SerialService();
++    this.link = this.ble;
+     this.waitingForResponse = null;
+     this.connected = false;
+     this._requestBusy = false;
++    this._connecting = false;
+ 
+-    this.ble.on('ready', () => {
+-      this.connected = true;
+-      this.emit('connected');
+-    });
+-    this.ble.on('disconnect', () => {
+-      this.connected = false;
+-      this.emit('disconnected');
+-    });
+-    this.ble.on('data', (data) => this.handleData(data));
+-    for (const event of ['error', 'reconnect-failed']) {
+-      this.ble.on(event, (...args) => this.emit(event, ...args));
++    // EventEmitter's special error event must never crash the server when there
++    // is no subscriber (e.g. a bad serial cable or a corrupt CU reply).
++    this.on('error', (error) => console.warn('[Control Unit]', error.message));
++
++    for (const link of [this.ble, this.serial]) {
++      link.on('ready', () => {
++        if (this.link !== link) return;
++        this.connected = true;
++        this.emit('connected');
++      });
++      link.on('disconnect', () => {
++        if (this.link !== link) return;
++        this.connected = false;
++        this.waitingForResponse?.reject(new Error('Control Unit disconnected'));
++        this.emit('disconnected');
++      });
++      link.on('data', (data) => {
++        if (this.link === link) this.handleData(data);
++      });
++      for (const event of ['error', 'reconnect-failed']) {
++        link.on(event, (...args) => {
++          if (this.link === link) this.emit(event, ...args);
++        });
++      }
+     }
+   }
+ 
+@@ -59,13 +76,29 @@
+   }
+ 
+   async connect(address = null) {
+-    await this.ble.connect(address);
+-    this.address = address || (this.ble.peripheral && addressOf(this.ble.peripheral)) || null;
++    const next = isSerialAddress(address) ? this.serial : this.ble;
++    if (this._connecting) throw new Error('Connection already in progress');
++    if (this.connected && (next !== this.link || (next === this.serial && address !== this.address))) {
++      throw new Error('Disconnect the current Control Unit first');
++    }
++    if (this._requestBusy && next !== this.link) throw new Error('Previous CU request still pending, try again');
++    this._connecting = true;
++    try {
++      if (next !== this.link) {
++        await this.link.disconnect();
++        this.link = next;
++      }
++      await next.connect(address);
++      this.address = address || (this.ble.peripheral && addressOf(this.ble.peripheral)) || null;
++    } finally {
++      this._connecting = false;
++    }
+   }
+ 
+   async disconnect() {
+-    await this.ble.disconnect();
++    await this.link.disconnect();
+     this.connected = false;
++    this.waitingForResponse?.reject(new Error('Control Unit disconnected'));
+   }
+ 
+   /** The answer a request waits for, or else an event. */
+@@ -116,26 +149,27 @@
+   /** Sends a request and waits for the answer starting with the same letter, one request at a time. */
+   async request(buffer, timeout = 5000) {
+     if (!this.connected) throw new Error('Not connected to Control Unit');
++    const link = this.link;
+     while (this._requestBusy) await new Promise((r) => setTimeout(r, 10));
++    if (!this.connected || link !== this.link) throw new Error('Control Unit disconnected');
+ 
+     this._requestBusy = true;
+     try {
+       return await new Promise((resolve, reject) => {
+-        const timeoutId = setTimeout(() => {
+-          this.waitingForResponse = null;
+-          reject(new Error('Request timeout'));
+-        }, timeout);
+-        this.waitingForResponse = {
++        const finish = (error, data) => {
++          clearTimeout(timeoutId);
++          if (this.waitingForResponse === waiting) this.waitingForResponse = null;
++          if (error) reject(error);
++          else resolve(data);
++        };
++        const timeoutId = setTimeout(() => finish(new Error('Request timeout')), timeout);
++        const waiting = {
+           expectedPrefix: buffer[0],
+-          resolve: (data) => {
+-            clearTimeout(timeoutId);
+-            resolve(data);
+-          },
++          resolve: (data) => finish(null, data),
++          reject: (error) => finish(error),
+         };
+-        this.ble.send(buffer).catch((err) => {
+-          clearTimeout(timeoutId);
+-          reject(err);
+-        });
++        this.waitingForResponse = waiting;
++        link.send(buffer).catch(waiting.reject);
+       });
+     } finally {
+       this._requestBusy = false;
+--- a/packages/backend/src/routes/bluetooth.js
++++ b/packages/backend/src/routes/bluetooth.js
+@@ -2,6 +2,7 @@
+ import { createPrismaClient } from '../lib/prisma.js';
+ import { SIMULATOR_ADDRESS } from '../services/simulator.js';
+ import { HttpError, route } from '../lib/http.js';
++import { isSerialAddress, listSerialDevices } from '../services/serial.js';
+ 
+ const router = express.Router();
+ const prisma = createPrismaClient();
+@@ -29,6 +30,18 @@
+ };
+ const currentDevice = () => syncService?.getDevice();
+ 
++async function serialCandidates() {
++  // Do not probe arbitrary serial devices. Only the user's explicit connect
++  // request opens the selected port and verifies that a Carrera CU replies.
++  if (!controlUnit?.serial) return [];
++  try {
++    return await listSerialDevices();
++  } catch (error) {
++    console.warn('[USB Carrera] Device discovery failed:', error.message);
++    return [];
++  }
++}
++
+ router.get('/status', (req, res) => {
+   const device = currentDevice();
+   const isSimulator = device === simulator;
+@@ -42,23 +55,29 @@
+ });
+ 
+ // GET /api/bluetooth/devices - the simulator, and the control unit when there is one
+-router.get('/devices', (req, res) => {
++router.get('/devices', async (req, res) => {
+   const devices = [{ ...SIMULATOR_DEVICE, connected: simulator?.isConnected() || false }];
+   if (controlUnit) {
+     devices.push({
+       address: controlUnit.ble?.peripheral?.address || 'CONTROL_UNIT',
+       name: 'Control Unit',
+       type: 'controlUnit',
+-      connected: controlUnit.isConnected(),
++      connected: controlUnit.isConnected() && !isSerialAddress(controlUnit.address),
+     });
+   }
++  devices.push(
++    ...(await serialCandidates()).map((device) => ({
++      ...device,
++      connected: controlUnit.isConnected() && controlUnit.address === device.address,
++    }))
++  );
+   res.json({ success: true, devices });
+ });
+ 
+ // POST /api/bluetooth/scan - Body: { timeout }; the simulator, and the control unit if one answers
+ router.post('/scan', async (req, res) => {
+-  const devices = [SIMULATOR_DEVICE];
+-  if (controlUnit) {
++  const devices = [SIMULATOR_DEVICE, ...(await serialCandidates())];
++  if (controlUnit && !(controlUnit.isConnected() && isSerialAddress(controlUnit.address))) {
+     try {
+       const address = await controlUnit.scan(req.body.timeout ?? 10000);
+       devices.push({ address, name: 'Control Unit', type: 'controlUnit' });
+@@ -97,6 +116,9 @@
+     try {
+       deviceType = await connectTo(address);
+     } catch (error) {
++      if (isSerialAddress(address) && error.message === 'Connection already in progress') {
++        return res.status(409).json({ success: false, error: error.message });
++      }
+       if (ALREADY_CONNECTING.includes(error.message)) return res.json({ success: true, message: error.message });
+       throw error;
+     }
+@@ -107,7 +129,7 @@
+       update: { lastConnected: new Date() },
+       create: {
+         address,
+-        name: simulated ? 'Simulateur' : 'Control Unit',
++        name: simulated ? 'Simulateur' : isSerialAddress(address) ? 'Control Unit (USB)' : 'Control Unit',
+         type: simulated ? 'simulator' : 'cu',
+         lastConnected: new Date(),
+       },
+@@ -143,7 +165,7 @@
+   route(null, async (req, res) => {
+     const device = currentDevice();
+     if (!device) refuse('No device connected');
+-    const ble = device.ble?.getPeripheralInfo?.() || null;
++    const ble = (device.link || device.ble)?.getPeripheralInfo?.() || null;
+     const connected = device.isConnected?.() || false;
+     const version = connected ? await device.version().catch(() => null) : null;
+     res.json({ success: true, data: { version, ble, connected } });
+--- /dev/null
++++ b/packages/backend/src/__tests__/serial.test.js
+@@ -0,0 +1,159 @@
++import { jest } from '@jest/globals';
++import { EventEmitter } from 'node:events';
++import {
++  SerialService,
++  SerialFrameDecoder,
++  encodeSerialRequest,
++  validReadReply,
++  serialPath,
++  listSerialDevices,
++} from '../services/serial.js';
++import { checksum } from '../services/protocol.js';
++
++const address = 'USB:/dev/ttyUSB0';
++const reply = (text, terminator = '$') => {
++  const b = Buffer.from(text);
++  return Buffer.concat([b, Buffer.from([0x30 + checksum(b, 1)]), Buffer.from(terminator)]);
++};
++const version = reply('05337');
++const timer = reply('?2214365871');
++const status = reply('?:0123456793506');
++const longerStatus = reply('?:777777770010000');
++const validPath = async () => ({ isCharacterDevice: () => true });
++
++class FakePort extends EventEmitter {
++  static list = async () => [{ path: '/dev/ttyS0' }, { path: '/dev/ttyUSB0' }, { path: '/dev/ttyACM1' }];
++  static instance;
++  static answer = (request) => (request.toString() === '"0$' ? version : null);
++  constructor(options) {
++    super();
++    this.options = options;
++    this.writes = [];
++    this.isOpen = false;
++    FakePort.instance = this;
++  }
++  open(done) {
++    this.isOpen = true;
++    done();
++  }
++  flush(done) {
++    done();
++  }
++  write(data, done) {
++    this.writes.push(data);
++    done();
++    const answer = FakePort.answer(data);
++    if (answer)
++      setImmediate(() => {
++        this.emit('data', answer.subarray(0, 3));
++        this.emit('data', answer.subarray(3));
++      });
++  }
++  drain(done) {
++    done();
++  }
++  close(done) {
++    this.isOpen = false;
++    this.emit('close');
++    done();
++  }
++}
++let serial;
++beforeEach(() => {
++  FakePort.answer = (request) => (request.toString() === '"0$' ? version : null);
++  serial = new SerialService({ load: async () => FakePort, verifyPath: validPath, timeout: 100 });
++  jest.spyOn(console, 'log').mockImplementation(() => {});
++  jest.spyOn(console, 'warn').mockImplementation(() => {});
++});
++afterEach(async () => {
++  await serial.disconnect();
++  jest.restoreAllMocks();
++});
++
++test('USB addresses are restricted to Linux USB TTY devices; candidates are not opened', async () => {
++  expect(serialPath(address)).toBe('/dev/ttyUSB0');
++  expect(() => serialPath('USB:/etc/passwd')).toThrow('Invalid USB serial address');
++  const results = await listSerialDevices(async () => FakePort);
++  expect(results.map((entry) => entry.address)).toEqual(['USB:/dev/ttyACM1', address]);
++  expect(FakePort.instance).toBeUndefined();
++});
++
++test('requests use the documented serial envelope (including the trailing dollar)', () => {
++  expect(encodeSerialRequest(Buffer.from('0')).toString()).toBe('"0$');
++  expect(encodeSerialRequest(Buffer.from('T26')).toString()).toBe('"T26$');
++});
++
++test('decoder handles split and concatenated messages, # terminators, and noise', () => {
++  const decoder = new SerialFrameDecoder();
++  expect(decoder.push(version.subarray(0, 2))).toEqual([]);
++  expect(decoder.push(Buffer.concat([version.subarray(2), timer]))).toEqual([
++    version.subarray(0, -1),
++    timer.subarray(0, -1),
++  ]);
++  expect(decoder.push(reply('05337', '#'))).toEqual([version.subarray(0, -1)]);
++  expect(decoder.push(Buffer.concat([Buffer.alloc(500, 0x41), Buffer.from('$'), version]))).toEqual([
++    version.subarray(0, -1),
++  ]);
++  expect(decoder.push(Buffer.concat([Buffer.from([0, 1, 0x24]), version]))).toEqual([version.subarray(0, -1)]);
++});
++
++test('checksums and exact lengths distinguish valid timer/status/version frames from garbage', () => {
++  for (const packet of [version, timer, status, longerStatus])
++    expect(validReadReply(packet.subarray(0, -1))).toBe(true);
++  expect(validReadReply(Buffer.from('053370'))).toBe(false);
++  expect(validReadReply(Buffer.from('05337'))).toBe(false);
++  expect(validReadReply(Buffer.from('?:000'))).toBe(false);
++  expect(validReadReply(Buffer.from('?2214365870'))).toBe(false);
++});
++
++test('opens at 19200 8N1 and waits for firmware; then forwards poll frames and command replies', async () => {
++  const ready = jest.fn();
++  const data = jest.fn();
++  serial.on('ready', ready);
++  serial.on('data', data);
++  const opening = serial.connect(address);
++  expect(serial.connected).toBe(false);
++  await opening;
++  const port = FakePort.instance;
++  expect(port.options).toMatchObject({
++    path: '/dev/ttyUSB0',
++    baudRate: 19200,
++    dataBits: 8,
++    stopBits: 1,
++    parity: 'none',
++    lock: true,
++    rtscts: false,
++    xon: false,
++    xoff: false,
++  });
++  expect(port.writes.map(String)).toEqual(['"0$']);
++  expect(ready).toHaveBeenCalledTimes(1);
++  expect(serial.connected).toBe(true);
++  await serial.send(Buffer.from('?'));
++  expect(port.writes.map(String)).toEqual(['"0$', '"?$']);
++  port.emit('data', Buffer.concat([timer, status, Buffer.from('T0$'), Buffer.from('053370$')]));
++  expect(data.mock.calls.map(([frame]) => frame.toString())).toEqual([
++    timer.subarray(0, -1).toString(),
++    status.subarray(0, -1).toString(),
++    'T0',
++  ]);
++});
++
++test('no or invalid firmware reply fails without leaving the port open', async () => {
++  FakePort.answer = () => Buffer.from('053370$');
++  await expect(serial.connect(address)).rejects.toThrow('No valid CU firmware reply');
++  expect(serial.connected).toBe(false);
++  expect(FakePort.instance.isOpen).toBe(false);
++  expect(serial.port).toBeNull();
++});
++
++test('an unplug emits disconnect, frees the port, and allows a new connection', async () => {
++  const disconnected = jest.fn();
++  serial.on('disconnect', disconnected);
++  await serial.connect(address);
++  FakePort.instance.close(() => {});
++  expect(serial.connected).toBe(false);
++  expect(disconnected).toHaveBeenCalledTimes(1);
++  await serial.connect(address);
++  expect(serial.connected).toBe(true);
++});
+--- a/packages/backend/src/__tests__/controlUnit.test.js
++++ b/packages/backend/src/__tests__/controlUnit.test.js
+@@ -235,3 +235,45 @@
+     });
+   });
+ });
++
++test('USB transport uses the same CU parser and can switch back to BLE', async () => {
++  ble.emit('disconnect');
++  class FakePort extends EventEmitter {
++    constructor() {
++      super();
++      this.isOpen = false;
++    }
++    open(cb) {
++      this.isOpen = true;
++      cb();
++    }
++    flush(cb) {
++      cb();
++    }
++    drain(cb) {
++      cb();
++    }
++    close(cb) {
++      this.isOpen = false;
++      this.emit('close');
++      cb();
++    }
++    write(data, cb) {
++      cb();
++      const command = data.toString();
++      const response = command === '"0$' ? reply('05337') : command === '"?$' ? TIMER : Buffer.from('T0');
++      setImmediate(() => this.emit('data', Buffer.concat([response, Buffer.from('$')])));
++    }
++  }
++  cu.serial.load = async () => FakePort;
++  cu.serial.verifyPath = async () => ({ isCharacterDevice: () => true });
++  await cu.connect('USB:/dev/ttyUSB0');
++  expect(await cu.version()).toBe('5337');
++  expect(await cu.poll()).toEqual({ controller: 1, timestamp: 0x12345678, sector: 1 });
++  expect(await cu.press(2)).toEqual({ success: true, buttonId: 2 });
++  await cu.disconnect();
++  expect(cu.isConnected()).toBe(false);
++  await cu.connect('AA:BB');
++  ble.emit('ready');
++  expect(cu.link).toBe(ble);
++});
+--- a/packages/backend/src/__tests__/bluetoothRoutes.test.js
++++ b/packages/backend/src/__tests__/bluetoothRoutes.test.js
+@@ -4,6 +4,7 @@
+ 
+ // The router shares the test client
+ jest.unstable_mockModule('../lib/prisma.js', () => ({ createPrismaClient: () => prisma }));
++jest.unstable_mockModule('serialport', () => ({ SerialPort: { list: async () => [{ path: '/dev/ttyUSB0' }] } }));
+ const {
+   default: bluetoothRouter,
+   setControlUnit,
+@@ -122,6 +123,22 @@
+     });
+   });
+ 
++  test('a USB candidate appears without probing and the selected address is passed to the CU', async () => {
++    controlUnit.serial = {};
++    controlUnit.scan.mockRejectedValueOnce(new Error('No BLE CU'));
++    const res = await api.post('/api/bluetooth/scan').send({ timeout: 20 });
++    expect(res.body.devices).toContainEqual({
++      address: 'USB:/dev/ttyUSB0',
++      name: 'Control Unit (USB – /dev/ttyUSB0)',
++      type: 'controlUnit',
++    });
++    expect(controlUnit.connect).not.toHaveBeenCalled();
++    const connected = await api.post('/api/bluetooth/connect').send({ address: 'USB:/dev/ttyUSB0' });
++    expect(connected.body).toMatchObject({ success: true, device: { name: 'Control Unit (USB)', type: 'cu' } });
++    expect(controlUnit.connect).toHaveBeenCalledWith('USB:/dev/ttyUSB0');
++    expect(sync.startPolling).toHaveBeenCalled();
++  });
++
+   test('a scan lists the simulator and the control unit found, if any', async () => {
+     let res = await api.post('/api/bluetooth/scan').send({ timeout: 500 });
+     expect(controlUnit.scan).toHaveBeenCalledWith(500);
